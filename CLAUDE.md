@@ -24,23 +24,30 @@ Sajda is a macOS 14+ menu bar app with a companion WidgetKit extension. There ar
 
 **Sajda (main app)**
 - `SajdaApp.swift` — `@main` entry point. Hosts a `MenuBarExtra` with `.window` style so the popover is a floating panel. Creates the single `PrayerTimesViewModel` and passes it into `ContentView`. Calls `LaunchAtLogin.enableOnFirstLaunchIfNeeded()` on first launch.
-- `ContentView.swift` — SwiftUI view + `PrayerTimesViewModel`. The view model handles CoreLocation (with an 8-second timeout), reverse geocoding via `CLGeocoder`, and falls back to `ipwho.is` for an IP-based approximate location when GPS is unavailable. Prayer data is fetched from the Aladhan API. A `Timer` fires every 30 s to keep `now` current; the UI uses `TimelineView(.periodic(from:by:15))` for the countdown ring.
+- `ContentView.swift` — SwiftUI view + `PrayerTimesViewModel`. The view model handles CoreLocation (with an 8-second timeout), reverse geocoding via `CLGeocoder`, and falls back to `ipwho.is` for an IP-based approximate location when GPS is unavailable. It loads at launch, shows the saved schedule first, and a `Timer` that fires every 30 s keeps `now` current and re-fetches when `schedule.needsRefresh()` (at most every 10 minutes). Notifications are scheduled for every upcoming prayer in the fetched days. The UI uses `TimelineView(.periodic(from:by:15))` for the countdown ring.
+- `Sajda.entitlements` — location access under the hardened runtime.
 - `LaunchAtLogin.swift` — thin wrapper around `SMAppService.mainApp` (ServiceManagement framework). Registers the app as a Login Item; `enableOnFirstLaunchIfNeeded()` auto-enables it on first launch via a `UserDefaults` flag (`sajda.didOfferLaunchAtLogin`).
 
 **SajdaWidget**
-- `SajdaWidget.swift` — WidgetKit extension. `SajdaTimelineProvider` fetches a fresh schedule and schedules the next refresh at the following prayer time (+60 s). Three widget sizes: small (next prayer only), medium (next prayer + 4-row list), large (next prayer + full list).
+- `SajdaWidget.swift` — WidgetKit plumbing. `SajdaTimelineProvider` builds an entry every 10 minutes plus one at each prayer time for the next 12 hours, and reloads after 4 hours. `WidgetLocation` resolves where the widget is (Location Services if already allowed → `ipwho.is` → last place that worked); `WidgetScheduleLoader` falls back to the saved schedule when the fetch fails.
+- `SajdaWidgetViews.swift` — pure SwiftUI views with no dependency on the widget environment, so they can be rendered outside WidgetKit. `SkyPhase` picks the background gradient from the current prayer period. Small: next prayer, countdown, progress. Medium: the same plus the five prayers. Large: adds dates and Sunrise. Everything is drawn in white with opacity so the system's accented (clear/tinted) rendering works without a separate layout.
+- `SajdaWidget.entitlements` — app sandbox (required for macOS to load the widget), network client, location.
 
 **Shared**
 - `PrayerTimes.swift` — all data types and networking, compiled into both targets:
-  - `PrayerSchedule` / `PrayerTime` / `PrayerName` — core value types
-  - `PrayerTimesService` — fetches from `https://api.aladhan.com/v1/timings` (method 2 = ISNA). Default location is London (51.5074, −0.1278).
-  - `PrayerSchedule.sample` — static fixture used for widget previews and Xcode Previews
+  - `PrayerSchedule` / `PrayerDay` / `PrayerTime` / `PrayerName` — core value types. A schedule holds several consecutive days (yesterday through a week ahead), so `nextPrayer` / `previousPrayer` are exact across midnight.
+  - `PrayerTimesService` — one request to `https://api.aladhan.com/v1/calendar/from/{date}/to/{date}` with `iso8601=true`. There is no default location.
+  - `PrayerConvention` — calculation rules by time zone. Empty means Aladhan picks the nearest authority; Central and South Asia are pinned (see README).
+  - `PrayerScheduleCache` — last schedule as JSON in `UserDefaults.standard`
+  - `PrayerClock` — locale-aware clock strings (12/24-hour)
+  - `PrayerSchedule.sample()` — fixture used for the widget placeholder and gallery
   - Private Decodable structs mirror the Aladhan API response shape
+- `ApproximateLocation.swift` — `ipwho.is` city-level lookup, compiled into both targets
 - `GlassPanel.swift` — `TransparentMenuBarWindow` NSViewRepresentable that gives the popover window a transparent background so the card's dark fill shows cleanly
 
 ## Key Constraints
 
-- **No persistence layer** — schedule is fetched fresh each launch and discarded; the widget refreshes itself via WidgetKit timelines.
-- **Shared target** — `PrayerTimes.swift` and `GlassPanel.swift` have membership in both the app and widget targets. Adding new shared types goes there.
-- **Location fallback chain**: CoreLocation GPS → `ipwho.is` IP geolocation → hard-coded London default (widget only).
-- **Calculation method is hardcoded** to `method=2` (ISNA) in the Aladhan query.
+- **App and widget do not share storage** — the app is ad-hoc signed, so there is no App Group. Each process keeps its own schedule cache and location in its own `UserDefaults.standard`, and the widget resolves its location itself.
+- **Shared target** — the files in `Shared/` have membership in both the app and widget targets. Adding new shared types goes there. Files are listed explicitly in `project.pbxproj`, so a new file needs entries there.
+- **Location fallback chain**: CoreLocation → `ipwho.is` IP geolocation → last known place. The widget cannot ask for location permission; it only uses it once the app has been granted it.
+- **No user setting for calculation method or Asr school yet** — `PrayerConvention` decides from the time zone.

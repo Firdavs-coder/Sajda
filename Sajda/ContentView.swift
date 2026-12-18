@@ -318,12 +318,16 @@ final class PrayerTimesViewModel: NSObject, ObservableObject {
     private var locationContinuation: CheckedContinuation<CLLocation, Error>?
     private var locationTimeoutTask: Task<Void, Never>?
     private var ticker: Timer?
+    private var isRefreshing = false
+    private var lastRefreshAttempt = Date.distantPast
 
     override init() {
         super.init()
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyKilometer
         startTicker()
+        // Load at launch so the menu bar shows a prayer before the first click.
+        Task { await load() }
     }
 
     var menuBarTitle: String {
@@ -348,16 +352,29 @@ final class PrayerTimesViewModel: NSObject, ObservableObject {
     }
 
     func load(force: Bool = false) async {
-        if isLoading || (!force && schedule != nil) {
+        if isRefreshing {
+            return
+        }
+        if !force, let schedule, !schedule.needsRefresh() {
             return
         }
 
-        isLoading = true
-        errorMessage = nil
-        usedApproximateLocation = false
+        isRefreshing = true
+        lastRefreshAttempt = Date()
+        defer { isRefreshing = false }
 
-        // Fast path: we have a cached location — show prayer times instantly,
-        // then silently verify the device hasn't moved in the background.
+        // Show the last saved timetable straight away. This is also what keeps
+        // the app useful while offline.
+        if schedule == nil, let saved = PrayerScheduleCache.load(), saved.covers(Date()) {
+            show(saved)
+        }
+
+        isLoading = schedule == nil
+        errorMessage = nil
+        defer { isLoading = false }
+
+        // Fast path: we have a cached location — fetch for it right away, then
+        // silently verify the device hasn't moved in the background.
         if !force, let cached = LocationCache.cached {
             do {
                 let fetched = try await PrayerTimesService.fetchSchedule(
@@ -365,9 +382,8 @@ final class PrayerTimesViewModel: NSObject, ObservableObject {
                     longitude: cached.lon,
                     locationName: cached.name
                 )
-                schedule = fetched
-                isLoading = false
-                scheduleNotifications(for: fetched)
+                usedApproximateLocation = false
+                show(fetched, save: true)
                 requestNotificationPermission()
                 Task { await refreshLocationIfMoved(cachedLat: cached.lat, cachedLon: cached.lon) }
                 return
@@ -390,26 +406,43 @@ final class PrayerTimesViewModel: NSObject, ObservableObject {
                 longitude: location.coordinate.longitude,
                 locationName: locationName
             )
-            schedule = fetched
-            scheduleNotifications(for: fetched)
+            usedApproximateLocation = false
+            show(fetched, save: true)
         } catch {
             do {
                 let approximateLocation = try await ApproximateLocationService.fetch()
-                usedApproximateLocation = true
                 let fetched = try await PrayerTimesService.fetchSchedule(
                     latitude: approximateLocation.latitude,
                     longitude: approximateLocation.longitude,
                     locationName: approximateLocation.displayName
                 )
-                schedule = fetched
-                scheduleNotifications(for: fetched)
+                usedApproximateLocation = true
+                show(fetched, save: true)
             } catch {
-                errorMessage = error.localizedDescription
+                // Keep showing saved times if we have them.
+                if schedule == nil {
+                    errorMessage = error.localizedDescription
+                }
             }
         }
 
         requestNotificationPermission()
-        isLoading = false
+    }
+
+    private func show(_ newSchedule: PrayerSchedule, save: Bool = false) {
+        schedule = newSchedule
+        scheduleNotifications(for: newSchedule)
+        if save {
+            PrayerScheduleCache.save(newSchedule)
+        }
+    }
+
+    /// Fetches again when the data is old or running out, at most every ten
+    /// minutes so a dead connection is not hammered.
+    private func refreshIfStale() {
+        guard schedule?.needsRefresh(at: now) ?? true else { return }
+        guard now.timeIntervalSince(lastRefreshAttempt) > 600 else { return }
+        Task { await load() }
     }
 
     private func startTicker() {
@@ -417,6 +450,7 @@ final class PrayerTimesViewModel: NSObject, ObservableObject {
         ticker = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.now = Date()
+                self?.refreshIfStale()
             }
         }
     }
@@ -499,22 +533,21 @@ final class PrayerTimesViewModel: NSObject, ObservableObject {
                 longitude: freshLocation.coordinate.longitude,
                 locationName: locationName
             )
-            schedule = updated
-            scheduleNotifications(for: updated)
+            usedApproximateLocation = false
+            show(updated, save: true)
         } catch {}
     }
 
-    /// Schedules a local notification for every upcoming prayer today (Sunrise excluded).
+    /// Schedules a local notification for every upcoming prayer in the fetched
+    /// days (Sunrise excluded), so alerts keep coming without a relaunch.
     private func scheduleNotifications(for schedule: PrayerSchedule) {
         let center = UNUserNotificationCenter.current()
         let now = Date()
 
-        // Replace any previously scheduled notifications for this app.
-        center.removePendingNotificationRequests(
-            withIdentifiers: PrayerName.allCases.map { "sajda.\($0.rawValue)" }
-        )
+        // Replace anything scheduled from an older timetable.
+        center.removeAllPendingNotificationRequests()
 
-        for prayer in schedule.prayers {
+        for prayer in schedule.days.flatMap(\.prayers) {
             guard prayer.name != .sunrise, prayer.date > now else { continue }
 
             let content = UNMutableNotificationContent()
@@ -528,7 +561,7 @@ final class PrayerTimesViewModel: NSObject, ObservableObject {
             )
             let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
             let request = UNNotificationRequest(
-                identifier: "sajda.\(prayer.name.rawValue)",
+                identifier: "sajda.\(Int(prayer.date.timeIntervalSince1970))",
                 content: content,
                 trigger: trigger
             )
@@ -631,58 +664,5 @@ private enum LocationCache {
         d.set(lat,  forKey: latKey)
         d.set(lon,  forKey: lonKey)
         d.set(name, forKey: nameKey)
-    }
-}
-
-struct ApproximateLocation {
-    let latitude: Double
-    let longitude: Double
-    let displayName: String
-}
-
-enum ApproximateLocationService {
-    static func fetch() async throws -> ApproximateLocation {
-        let endpoint = URL(string: "https://ipwho.is/")!
-        let (data, response) = try await URLSession.shared.data(from: endpoint)
-
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200..<300).contains(httpResponse.statusCode) else {
-            throw PrayerLocationError.locationUnavailable
-        }
-
-        let decoded = try JSONDecoder().decode(IPWhoIsLocationResponse.self, from: data)
-        guard decoded.success else {
-            throw PrayerLocationError.locationUnavailable
-        }
-
-        return ApproximateLocation(
-            latitude: decoded.latitude,
-            longitude: decoded.longitude,
-            displayName: decoded.displayName
-        )
-    }
-}
-
-private struct IPWhoIsLocationResponse: Decodable {
-    let success: Bool
-    let latitude: Double
-    let longitude: Double
-    let city: String?
-    let region: String?
-    let country: String?
-
-    var displayName: String {
-        let primary = city ?? region
-
-        switch (primary, country) {
-        case let (primary?, country?) where primary != country:
-            return "\(primary), \(country)"
-        case let (primary?, _):
-            return primary
-        case let (_, country?):
-            return country
-        default:
-            return "Approximate Location"
-        }
     }
 }
