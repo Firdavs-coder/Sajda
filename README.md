@@ -20,6 +20,16 @@ Sajda lives in your menu bar and shows the current prayer at a glance. Click it 
 - **Launch at login** — reappears after reboot
 - **IP fallback** — approximates location via IP when GPS is unavailable
 
+## Widgets
+
+![Sajda widgets in large, medium and small sizes](docs/widgets.png)
+
+Every size shows the next prayer, a live countdown and how far along you are toward it. Medium adds the five daily prayers, and large adds Sunrise and the Gregorian and Hijri dates.
+
+The background follows the day, from dawn through to night:
+
+![The small widget in its six skies: dawn, morning, midday, afternoon, sunset and night](docs/widget-skies.png)
+
 ## Requirements
 
 - macOS 14.0 or later
